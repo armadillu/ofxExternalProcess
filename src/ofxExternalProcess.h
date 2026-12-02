@@ -4,15 +4,20 @@
 //
 //  Created by Oriol Ferrer Mesià on 26/11/15.
 //
-//
 
-#ifndef __LP__ofxExternalProcess__
-#define __LP__ofxExternalProcess__
+#pragma once
 
 #include "ofMain.h"
 #include "Poco/Process.h"
-#include "Poco/PipeStream.h"
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <future>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
 class ofxExternalProcess{
 
@@ -26,107 +31,81 @@ public:
 	};
 
 	struct Result{
-		ofxExternalProcess * who;
+		ofxExternalProcess * who = nullptr;
 		std::string commandFullPath;
-		int statusCode;
+		std::int32_t statusCode = -1;
 		std::string stdOutput;
 		std::string errOutput;
 		std::string combinedOutput;
-		float runTime;
-		Result(){
-			statusCode = -1;
-			runTime = 0.0f;
-		}
+		float runTime = 0.0f;
 	};
 
 	ofxExternalProcess();
 	~ofxExternalProcess();
 
+	// Configuration applies to the next execution.
 	void setup(std::string workingDir, std::string scriptCommand, std::vector<std::string> args);
-	void setSleepTimeAfterDone(int ms){ sleepMSAfterFinished = ms;} //sleep this # of ms after ext process ends
-	void setLivePipe(OUT_PIPE pipe);///when running threaded, you can get live stdOut/stdErr output
-									///from one of the pipes, or from both at the same time (but mixed, so you dony know whats out and whats err)
+	void setSleepTimeAfterDone(std::int32_t ms);
+	void setLivePipe(OUT_PIPE pipe);
+	void setIoBufferSize(std::size_t bufferSize);
 
-	void setIoBufferSize(size_t bufferSize);
+	// Delay between reads from the stream selected for live output.
+	void setLivePipeOutputDelay(std::int32_t ms);
 
-	///use this to slow down stdout stderr pipe reading
-	///use it if you want a more progressive output from getSmartOutput()
-	///in case you are drawing to screen.
-	void setLivePipeOutputDelay(int ms){outputPipeReadDelay = ms;}
+	// Call on the app thread to deliver completed results.
+	void update();
+	bool isRunning();
 
-	//void setLivePipeBufferReadSize(int s){readBufferSize = s;}
-
-	void update(); //must call this if you care about getting notified when ext process ends
-
-	bool isRunning(){return state != IDLE;}
-
-	//these will work on accordance to your choice for setLivePipe().
-	//you can call the apropiate method as the process is running to get "live" output on that pipe;
-	//but if you call a method that doesnt match your setting for setLivePipe() you will get an empty string
-	//until the process is fully finished; at that time, you will get the full output for any pipe.
-	std::string getStdOut();	///returns what the process has spitted out so far
+	// During execution only the selected live output is available. Afterward the
+	// captured streams are available separately, or in one string in combined mode.
+	std::string getStdOut();
 	std::string getStdErr();
-	std::string getCombinedOutput(); //returns what the process has spitted on both stdout and stderr
-	std::string getSmartOutput(); //returns the appropiate above method according to the chose setLivePipe() setting
+	std::string getCombinedOutput();
+	std::string getSmartOutput();
 
-	//start the external process
-	void executeBlocking(); ///execute in current thread, blocks until script ends
-	void executeInThreadAndNotify(); ///spawns a new thread, executes, and notifies. you must addListener for "eventProcessEnded" event to get notified
-									///you must call update() every frame for the notification to work.
+	void executeBlocking();
+	void executeInThreadAndNotify();
 
 	void kill();
-	void join(long milliseconds = -1); 	//if u spawned the process with executeInThreadAndNotify(),
-										//mostly makes sense for destructors that want to destroy a ofxExternalProcess that is running
-										//-1 waits forever
+	// Wait for the current execution, with a negative timeout meaning indefinitely.
+	void join(std::int64_t milliseconds = -1);
 
-	ofEvent<Result> eventProcessEnded; //will get triggered when the script is done.
+	ofEvent<Result> eventProcessEnded;
 
-	///get the result of the process execution. includes stdout / err, and exit status code.
-	///if you call this ahead of time (ie when no process has been run, or while its still running
-	///you will get garbage.
-	ofxExternalProcess::Result getLastExecutionResult(){return result;}
+	// During execution, returns the command and a status of -1 until the result is ready.
+	Result getLastExecutionResult();
 
-protected:
+private:
 
-	enum State{
-		IDLE,
-		RUNNING,
-		SLEEPING_AFTER_RUN
+	struct Settings{
+		std::string workingDir;
+		std::string command;
+		std::vector<std::string> args;
+		OUT_PIPE livePipe = STDOUT_PIPE;
+		std::int32_t readBufferSize = 32;
+		std::int32_t readDelay = 0;
+		std::int32_t sleepAfterRun = 0;
 	};
 
+	void execute(bool inThread);
+	void run(const Settings & settings);
+	std::int32_t runProcess(const Settings & settings);
+	void readOutput(Poco::Pipe & pipe, std::string * output, std::int32_t bufferSize, std::int32_t delay);
+	std::int32_t waitForProcess();
+	// The caller must hold mutex while accessing the handle or publishing a result.
+	void signalProcess(bool force);
+	void finish(std::int32_t statusCode, float runTime);
+
 	std::mutex mutex;
-
-	void threadedFunction();
-
-	bool pendingNotification;
+	Settings settings;
+	OUT_PIPE activePipe = STDOUT_PIPE;
+	bool isSetup = false;
+	bool running = false;
+	bool terminationRequested = false;
+	bool dispatchingNotifications = false;
 	Result result;
-
-	State state;
-	bool isSetup;
-
-	int sleepMSAfterFinished = 0;  //
-	int outputPipeReadDelay = 0; //ms - used to slow down the reading from pipe in case you want to draw
-								//the output on screen - this way you can get a more natural scrolling.
-
-	std::string scriptWorkingDir;
-	std::string scriptCommand;
-
-	std::vector<std::string> commandArgs;
-
-	std::string stdOutput;
-	std::string errOutput;
-	std::string combinedOutput;
-
-	size_t ioReadBufferSize = 32;
-
-	OUT_PIPE liveReadPipe;
-
-	void readStreamWithProgress(Poco::PipeInputStream & input,
-								std::string & output);
-
-	Poco::ProcessHandle * phPtr = nullptr;
-
-	std::future<void> future;
+	std::deque<Result> completedResults;
+	std::optional<Poco::ProcessHandle> processHandle;
+	std::shared_future<void> completion;
+	std::thread worker;
 };
-
-#endif /* defined(__LP__ofxExternalProcess__) */

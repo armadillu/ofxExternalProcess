@@ -4,274 +4,377 @@
 //
 //  Created by Oriol Ferrer Mesià on 26/11/15.
 //
-//
 
 #include "ofxExternalProcess.h"
 
-#include "Poco/StreamCopier.h"
-#include "Poco/Buffer.h"
+#include "Poco/Pipe.h"
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <utility>
+#if defined(__APPLE__) || defined(TARGET_LINUX)
+	#include <pthread.h>
+#endif
 
 using namespace std;
 
 ofxExternalProcess::ofxExternalProcess(){
-
-	state = IDLE;
-	liveReadPipe = STDOUT_PIPE;
-	isSetup = false;
-	pendingNotification = false;
 	result.who = this;
 }
 
 ofxExternalProcess::~ofxExternalProcess(){
-	if(state != IDLE){
-		join();
+	join();
+	if(worker.joinable()){
+		worker.join();
 	}
 }
 
 void ofxExternalProcess::setup(string workingDir, string scriptCommand, vector<string> args){
-	scriptWorkingDir = workingDir;
-	this->scriptCommand = scriptCommand;
-	result.commandFullPath = scriptCommand;
-	commandArgs = args;
+	lock_guard<std::mutex> lock(mutex);
+	settings.workingDir = std::move(workingDir);
+	settings.command = std::move(scriptCommand);
+	settings.args = std::move(args);
 	isSetup = true;
-	result.who = this;
+}
+
+void ofxExternalProcess::setSleepTimeAfterDone(std::int32_t ms){
+	lock_guard<std::mutex> lock(mutex);
+	settings.sleepAfterRun = ms;
 }
 
 void ofxExternalProcess::setLivePipe(OUT_PIPE pipe){
-	liveReadPipe = pipe;
+	lock_guard<std::mutex> lock(mutex);
+	settings.livePipe = pipe;
 }
 
+void ofxExternalProcess::setIoBufferSize(std::size_t bufferSize){
+	lock_guard<std::mutex> lock(mutex);
+	settings.readBufferSize = static_cast<std::int32_t>(std::min<std::size_t>(
+		std::max<std::size_t>(bufferSize, 1), (std::numeric_limits<std::int32_t>::max)()));
+}
 
-void ofxExternalProcess::setIoBufferSize(size_t bufferSize){
-	ioReadBufferSize = std::max(bufferSize, (size_t) 1);
+void ofxExternalProcess::setLivePipeOutputDelay(std::int32_t ms){
+	lock_guard<std::mutex> lock(mutex);
+	settings.readDelay = ms;
 }
 
 void ofxExternalProcess::update(){
-
-	if(pendingNotification){
-		ofNotifyEvent(eventProcessEnded, result, this);
-		ofLogNotice("ofxExternalProcess") << "Notify Listeners that '" << scriptCommand << "' at '" << scriptWorkingDir << "' is done";
-		pendingNotification = false;
-	}
-}
-
-
-void ofxExternalProcess::executeBlocking(){
-	if(!isSetup){
-		ofLogError("ofxExternalProcess") << "not setup! cant executeBlocking()!";
-		return;
-	}
-	threadedFunction();
-}
-
-void ofxExternalProcess::executeInThreadAndNotify(){
-
-	if(!isSetup){
-		ofLogError("ofxExternalProcess") << "not setup! cant executeInThreadAndNotify()!";
+	unique_lock<std::mutex> lock(mutex);
+	if(dispatchingNotifications || completedResults.empty()){
 		return;
 	}
 
-	if(state == IDLE){
-		string localArgs;
-		for(string & arg : commandArgs){
-			localArgs += arg + " ";
+	dispatchingNotifications = true;
+	const auto count = completedResults.size();
+	try{
+		// Defer completions created by listeners until the next update.
+		for(std::size_t i = 0; i < count; ++i){
+			auto finished = std::move(completedResults.front());
+			completedResults.pop_front();
+			lock.unlock();
+			ofNotifyEvent(eventProcessEnded, finished, this);
+			lock.lock();
 		}
-		ofLogNotice("ofxExternalProcess") << "start Thread running external process '" << scriptCommand << "' in working dir '"  << scriptWorkingDir << "' with args: [" << localArgs << "]";
-		state = RUNNING;
-		future = std::async(std::launch::async, &ofxExternalProcess::threadedFunction, this);
-	}else{
-		ofLogError("ofxExternalProcess") << "can't executeInThreadAndNotify() bc we are already running!";
+	}catch(...){
+		if(!lock.owns_lock()){
+			lock.lock();
+		}
+		dispatchingNotifications = false;
+		throw;
 	}
+	dispatchingNotifications = false;
 }
 
+bool ofxExternalProcess::isRunning(){
+	lock_guard<std::mutex> lock(mutex);
+	return running;
+}
 
 string ofxExternalProcess::getStdOut(){
-	string out;
-	mutex.lock();
-	out = stdOutput;
-	mutex.unlock();
-	return out;
+	lock_guard<std::mutex> lock(mutex);
+	return running && activePipe != STDOUT_PIPE ? string{} : result.stdOutput;
 }
 
-
 string ofxExternalProcess::getStdErr(){
-	string out;
-	mutex.lock();
-	out = errOutput;
-	mutex.unlock();
-	return out;
+	lock_guard<std::mutex> lock(mutex);
+	return running && activePipe != STDERR_PIPE ? string{} : result.errOutput;
 }
 
 string ofxExternalProcess::getCombinedOutput(){
-	string out;
-	mutex.lock();
-	out = combinedOutput;
-	mutex.unlock();
-	return out;
+	lock_guard<std::mutex> lock(mutex);
+	return result.combinedOutput;
 }
 
 string ofxExternalProcess::getSmartOutput(){
-
-	switch (liveReadPipe) {
-		case STDOUT_PIPE: return getStdOut();
-		case STDERR_PIPE: return getStdErr();
-		case STDOUT_AND_STDERR_PIPE: return getCombinedOutput();
-		default: break;
+	lock_guard<std::mutex> lock(mutex);
+	switch(activePipe){
+		case STDOUT_PIPE: return result.stdOutput;
+		case STDERR_PIPE: return result.errOutput;
+		case STDOUT_AND_STDERR_PIPE: return result.combinedOutput;
+		case IGNORE_OUTPUT: return {};
 	}
-	return "";
+	return {};
 }
 
+ofxExternalProcess::Result ofxExternalProcess::getLastExecutionResult(){
+	lock_guard<std::mutex> lock(mutex);
+	if(!running){
+		return result;
+	}
 
-void ofxExternalProcess::threadedFunction(){
+	Result pending;
+	pending.who = this;
+	pending.commandFullPath = result.commandFullPath;
+	return pending;
+}
 
-	state = RUNNING;
+void ofxExternalProcess::executeBlocking(){
+	execute(false);
+}
 
-	#ifdef TARGET_WIN32
-	#elif defined(TARGET_LINUX)
-	pthread_setname_np(pthread_self(), "ofxExternalProcess");
-	#else
-	pthread_setname_np("ofxExternalProcess");
-	#endif
+void ofxExternalProcess::executeInThreadAndNotify(){
+	execute(true);
+}
+
+void ofxExternalProcess::execute(bool inThread){
+	unique_lock<std::mutex> lock(mutex);
+	if(!isSetup || running){
+		const auto reason = !isSetup ? "setup() is required before execution" : "a process is already running";
+		lock.unlock();
+		ofLogError("ofxExternalProcess") << reason;
+		return;
+	}
+
+	// A previous worker has finished accessing this instance once it publishes its result.
+	if(worker.joinable()){
+		worker.join();
+	}
+
+	Result pending;
+	pending.who = this;
+	pending.commandFullPath = settings.command;
+	packaged_task<void()> task([this, config = settings, inThread]{
+		if(inThread){
+#if defined(__APPLE__)
+			pthread_setname_np("ofxExtProcess");
+#elif defined(TARGET_LINUX)
+			pthread_setname_np(pthread_self(), "ofxExtProcess");
+#endif
+		}
+		run(config);
+	});
+	completion = task.get_future().share();
+	result = std::move(pending);
+	activePipe = settings.livePipe;
+	terminationRequested = false;
+	running = true;
+
+	if(inThread){
+		try{
+			worker = thread(std::move(task));
+		}catch(const std::exception & exc){
+			finish(-1, 0.0f);
+			lock.unlock();
+			ofLogError("ofxExternalProcess") << "Could not start worker: " << exc.what();
+		}
+	}else{
+		lock.unlock();
+		task();
+	}
+}
+
+void ofxExternalProcess::run(const Settings & config){
+	const auto start = chrono::steady_clock::now();
+	std::int32_t statusCode = -1;
+	try{
+		statusCode = runProcess(config);
+	}catch(const std::exception & exc){
+		ofLogError("ofxExternalProcess") << "Error running '" << config.command << "': " << exc.what();
+	}
+
+	const auto runTime = chrono::duration<float>(chrono::steady_clock::now() - start).count();
+	if(config.sleepAfterRun > 0){
+		ofSleepMillis(config.sleepAfterRun);
+	}
+
+	lock_guard<std::mutex> lock(mutex);
+	finish(statusCode, runTime);
+}
+
+std::int32_t ofxExternalProcess::runProcess(const Settings & config){
+	{
+		lock_guard<std::mutex> lock(mutex);
+		if(terminationRequested){
+			return -1;
+		}
+	}
 
 	Poco::Pipe outPipe;
-	Poco::Pipe errPipe;
-	Poco::Pipe combinedPipe;
+	optional<Poco::Pipe> errPipe;
+	if(config.livePipe == STDOUT_PIPE || config.livePipe == STDERR_PIPE){
+		errPipe.emplace();
+	}
 
-	Poco::Process::Args args = commandArgs;
-	Poco::PipeInputStream istrStd(outPipe);
-	Poco::PipeInputStream istrErr(errPipe);
-	Poco::PipeInputStream istrCombined(combinedPipe);
+	auto handle = Poco::Process::launch(config.command, config.args, config.workingDir,
+									  nullptr, &outPipe, errPipe ? &*errPipe : &outPipe);
+	{
+		lock_guard<std::mutex> lock(mutex);
+		processHandle.emplace(handle);
+		if(terminationRequested){
+			signalProcess(false);
+		}
+	}
 
+	future<void> otherReader;
 	try{
-		float t = ofGetElapsedTimef();
-		Poco::ProcessHandle ph = Poco::Process::launch(
-													scriptCommand,
-													args,
-													scriptWorkingDir,
- 													nullptr, //inPipe TODO!
-													liveReadPipe == STDOUT_AND_STDERR_PIPE ? &combinedPipe : &outPipe,
-													liveReadPipe == STDOUT_AND_STDERR_PIPE ? &combinedPipe : &errPipe
-													);
-		phPtr = &ph;
-
-		if(liveReadPipe != IGNORE_OUTPUT){
-			//read one pipe "live", without blocking, so that we can get live status updates from the process
-			if(liveReadPipe == STDOUT_AND_STDERR_PIPE){
-				readStreamWithProgress(istrCombined, combinedOutput);
-			}else{
-				if(liveReadPipe == STDERR_PIPE){
-					readStreamWithProgress(istrErr, errOutput);
-				}else{
-					readStreamWithProgress(istrStd, stdOutput);
-				}
+		switch(config.livePipe){
+			case STDOUT_PIPE:
+			case STDERR_PIPE:{
+				const bool liveStdout = config.livePipe == STDOUT_PIPE;
+				auto & livePipe = liveStdout ? outPipe : *errPipe;
+				auto & otherPipe = liveStdout ? *errPipe : outPipe;
+				auto & liveOutput = liveStdout ? result.stdOutput : result.errOutput;
+				auto & otherOutput = liveStdout ? result.errOutput : result.stdOutput;
+				otherReader = std::async(std::launch::async, &ofxExternalProcess::readOutput,
+										 this, std::ref(otherPipe), &otherOutput, config.readBufferSize, 0);
+				readOutput(livePipe, &liveOutput, config.readBufferSize, config.readDelay);
+				break;
 			}
+			case STDOUT_AND_STDERR_PIPE:
+				readOutput(outPipe, &result.combinedOutput, config.readBufferSize, config.readDelay);
+				break;
+			case IGNORE_OUTPUT:
+				// Drain a single pipe without retaining either output stream.
+				readOutput(outPipe, nullptr, 16384, 0);
+				break;
 		}
 
-		try {
-			result.statusCode = ph.wait(); //this blocks for as long as the ext process is running
-		}catch(exception e){
-			ofLogError("ofxExternalProcess") << "exception while process '" << scriptCommand << "' is executing";
-			ofLogError("ofxExternalProcess") << e.what();
+		const auto statusCode = waitForProcess();
+		if(otherReader.valid()){
+			otherReader.get();
 		}
-		phPtr = nullptr;
-		result.runTime = ofGetElapsedTimef() - t;
-		
-	}catch(const Poco::Exception& exc){
-		ofLogFatalError("ofxExternalProcess::exception") << exc.displayText();
-		phPtr = nullptr;
-	}
-
-	std::stringstream ss;
-
-	if(liveReadPipe != IGNORE_OUTPUT){
+		return statusCode;
+	}catch(...){
+		{
+			lock_guard<std::mutex> lock(mutex);
+			signalProcess(true);
+		}
 		try{
-			if(liveReadPipe != STDOUT_AND_STDERR_PIPE){ //if we didnt read both pipes at the same time,
-														//fully read the one that hasn't beed read yet
-				if(liveReadPipe == STDERR_PIPE){
-					Poco::StreamCopier::copyStream(istrStd, ss);
-					stdOutput = ss.str();
-				}else{
-					Poco::StreamCopier::copyStream(istrErr, ss);
-					errOutput = ss.str();
-				}
+			waitForProcess();
+		}catch(const std::exception & exc){
+			lock_guard<std::mutex> lock(mutex);
+			processHandle.reset();
+			ofLogError("ofxExternalProcess") << "Could not reap child: " << exc.what();
+		}
+		throw;
+	}
+}
+
+void ofxExternalProcess::readOutput(Poco::Pipe & pipe, string * output,
+								   std::int32_t bufferSize, std::int32_t delay){
+	try{
+		vector<char> buffer(bufferSize);
+		std::int32_t bytesRead;
+		while((bytesRead = pipe.readBytes(buffer.data(), bufferSize)) > 0){
+			if(output){
+				lock_guard<std::mutex> lock(mutex);
+				output->append(buffer.data(), bytesRead);
 			}
-		}catch(const Poco::Exception& exc){
-			ofLogFatalError("ofxExternalProcess::exception") << exc.displayText();
-			phPtr = nullptr;
+			if(delay > 0){
+				ofSleepMillis(delay);
+			}
 		}
+	}catch(...){
+		pipe.close(Poco::Pipe::CLOSE_READ);
+		lock_guard<std::mutex> lock(mutex);
+		signalProcess(true);
+		throw;
 	}
-
-	if(sleepMSAfterFinished > 0){
-		state = SLEEPING_AFTER_RUN;
-		ofSleepMillis(sleepMSAfterFinished); //hold the status output 5 secs on screen
-	}
-
-	pendingNotification = true;
-	result.stdOutput = stdOutput;
-	result.errOutput = errOutput;
-	result.combinedOutput = combinedOutput;
-
-	state = IDLE;
 }
 
+std::int32_t ofxExternalProcess::waitForProcess(){
+#ifdef TARGET_WIN32
+	optional<Poco::ProcessHandle> handle;
+	{
+		lock_guard<std::mutex> lock(mutex);
+		handle = processHandle;
+	}
+	if(!handle){
+		return -1;
+	}
 
-void ofxExternalProcess::join(long milliseconds){
+	const std::int32_t statusCode = handle->wait();
+	lock_guard<std::mutex> lock(mutex);
+	processHandle.reset();
+	return statusCode;
+#else
+	for(;;){
+		{
+			// Serialize reaping with kill() so we never signal a PID after reaping it.
+			lock_guard<std::mutex> lock(mutex);
+			if(!processHandle){
+				return -1;
+			}
+			const std::int32_t statusCode = processHandle->tryWait();
+			if(statusCode != -1){
+				processHandle.reset();
+				return statusCode;
+			}
+		}
+		ofSleepMillis(10);
+	}
+#endif
+}
 
-	if(state == RUNNING || state == SLEEPING_AFTER_RUN){
-		ofLogNotice("ofxExternalProcess") << "Waiting for process thread to die...";
-		if(milliseconds >= 0){
-			std::future_status status = future.wait_for(std::chrono::milliseconds(milliseconds));
+void ofxExternalProcess::finish(std::int32_t statusCode, float runTime){
+	result.statusCode = statusCode;
+	result.runTime = runTime;
+	running = false;
+	completedResults.push_back(result);
+}
+
+void ofxExternalProcess::join(std::int64_t milliseconds){
+	shared_future<void> finished;
+	{
+		lock_guard<std::mutex> lock(mutex);
+		finished = completion;
+	}
+	if(finished.valid()){
+		if(milliseconds < 0){
+			finished.wait();
 		}else{
-			future.wait();
+			finished.wait_for(chrono::milliseconds(milliseconds));
 		}
-		ofLogNotice("ofxExternalProcess") << "Done waiting!";
-	}else{
-		ofLogWarning("ofxExternalProcess") << "Can't join() bc no thread is running";
 	}
 }
-
 
 void ofxExternalProcess::kill(){
-	if (phPtr != nullptr) {
-		ofLogWarning("ofxExternalProcess") << "Trying to kill process!";
-		try {
-			#ifdef TARGET_WIN32
-			Poco::Process::kill(*phPtr);
-			#else
-			Poco::Process::requestTermination(phPtr->id()); //slightly nicer kill on unix based
-			#endif
-		} catch (exception e) {
-			ofLogError("ofxExternalProcess") << e.what();
-		}
-		ofLogWarning("ofxExternalProcess") << "Done killing process!";
+	lock_guard<std::mutex> lock(mutex);
+	if(running){
+		terminationRequested = true;
+		signalProcess(false);
 	}
 }
 
-void ofxExternalProcess::readStreamWithProgress(Poco::PipeInputStream & input, string & output){
-
-	std::stringstream ss;
-	int bufferSize = 8; ///ioReadBufferSize;
-	Poco::Buffer<char> buffer(bufferSize);
-	std::streamsize sz = 0;
-	input.read(buffer.begin(), bufferSize);
-	std::streamsize n = input.gcount();
-
-	size_t count = 0;
-	while (n > 0){
-		sz += n;
-		ss.write(buffer.begin(), n);
-		if (input && ss){
-			input.read(buffer.begin(), bufferSize);
-			n = input.gcount();
-		}else{
-			n = 0;
+void ofxExternalProcess::signalProcess(bool force){
+	if(!processHandle){
+		return;
+	}
+	try{
+#ifndef TARGET_WIN32
+		if(!force){
+			Poco::Process::requestTermination(processHandle->id());
+			return;
 		}
-		if(count % ioReadBufferSize == 0){
-			mutex.lock();
-			output = ss.str();
-			mutex.unlock();
-		}
-		if(outputPipeReadDelay > 0) ofSleepMillis(outputPipeReadDelay);
-		count++;
+#else
+		(void) force;
+#endif
+		// The PID remains reserved while we own the handle or the child is unreaped.
+		// Killing by handle on Windows would close the handle used by wait().
+		Poco::Process::kill(processHandle->id());
+	}catch(const std::exception & exc){
+		ofLogError("ofxExternalProcess") << "Could not terminate child: " << exc.what();
 	}
 }

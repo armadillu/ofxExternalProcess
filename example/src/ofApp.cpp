@@ -53,11 +53,11 @@ void ofApp::draw(){
 }
 
 
-void ofApp::keyPressed(int key){
+void ofApp::keyPressed(std::int32_t key){
 
 }
 
 
-void ofApp::mousePressed(int x, int y, int button){
+void ofApp::mousePressed(std::int32_t x, std::int32_t y, std::int32_t button){
 }
 
